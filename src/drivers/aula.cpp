@@ -39,6 +39,15 @@
 // github.com/wushuai0802/myfinder-device-battery (engine/upstream-protocols.md, sections
 // "MCHOSE BY keyboard receiver 3554:FA09" and "MCHOSE 41E4:2001 and other 41E4 identities").
 //
+// Redragon K673RGB-Pro (UCAL Pro) shares 3554:FA09. The official v2.0 package at
+// https://redragonshop.com/blogs/product-download/ucal-k673-pro lists the six-byte model code
+// 03 00 00 00 00 73 in Dev/kb/PRO/KB.ini. github.com/A7ALABS/redragon-k673-macos confirms the 13 05 01
+// identity request over this receiver. A hardware capture confirms the model code and that
+// 13 07 01 reports whether the keyboard is linked: 13 07 01 00 01 <online> ... <sum>.
+// A 13 0A notification with subtype 02 reports the same flag as the link changes. OemDrv.exe
+// handles subtype 05 as battery percentage at byte 6. The capture from the K673 contained
+// only identity and link reports. Keep the HID handle open to collect notifications between polls.
+//
 // AULA HERO 68 Air (and possibly other AULA keyboards) on the "8K Wireless Receiver" (VID 372E,
 // PID 106C) speaks a different, acknowledged protocol on usage page FF60 / usage 61 (interface 2):
 //  * 20-byte reports: 09 66, three control bytes, 14 payload bytes, checksum.
@@ -80,6 +89,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <map>
+#include <memory>
 
 namespace {
 
@@ -87,6 +98,13 @@ struct Receiver {
     USHORT vid, pid;
 };
 const Receiver kReceivers[] = { { 0x3554, 0xFA09 }, { 0x3554, 0xFB40 }, { 0x41E4, 0x2001 }, { 0x41E4, 0x2004 }, { 0x05AC, 0x024F } };
+constexpr BYTE kK673Model[] = { 0x03, 0x00, 0x00, 0x00, 0x00, 0x73 };
+constexpr wchar_t kK673Name[] = L"Redragon K673RGB-Pro";
+
+bool IsFa09ByCollection(const HidColl& c) {
+    return c.vid == 0x3554 && c.pid == 0xFA09 && c.iface == 1 && c.page() == 0xFF02 &&
+           c.usage() == 0x0002 && c.inLen() == 20 && c.outLen() == 20 && c.featLen() == 0;
+}
 
 // 05AC:024F is shared with the SONiX dongles (sonix.cpp), so only the MCHOSE layout is accepted there.
 bool IsAppleId(USHORT vid, USHORT pid) { return vid == 0x05AC && pid == 0x024F; }
@@ -139,6 +157,24 @@ BYTE Sum(const std::vector<BYTE>& b, size_t n) {
     return (BYTE)(s & 0xFF);
 }
 
+enum class ByLink { Unknown, Offline, Online };
+
+struct ByNotifications {
+    ByLink link = ByLink::Unknown;
+    int level = -1;
+
+    void Read(const std::vector<BYTE>& r) {
+        if (r.size() != 20 || r[0] != 0x13 || r[1] != 0x0A || r[19] != Sum(r, 19)) return;
+        if (r[5] == 0x02 && r[6] <= 1) link = r[6] ? ByLink::Online : ByLink::Offline;
+        if (r[5] == 0x05 && r[6] <= 100) level = r[6];
+    }
+};
+
+struct Fa09Listener {
+    std::unique_ptr<HidDev> dev;
+    bool k673;
+};
+
 bool SendRequest(HidDev& d, BYTE cmd, BYTE packets) {
     std::vector<BYTE> req(20, 0);
     req[0] = 0x13;
@@ -148,20 +184,20 @@ bool SendRequest(HidDev& d, BYTE cmd, BYTE packets) {
     return d.Write(req);
 }
 
-// Sends 13 <cmd> ... and waits for the matching reply, resending every 1.3 s within `totalMs`.
-bool Exchange(HidDev& d, BYTE cmd, std::vector<BYTE>& r, int totalMs) {
+// Sends 13 <cmd> ... and waits for the matching reply, resending within `totalMs`.
+bool Exchange(HidDev& d, BYTE cmd, std::vector<BYTE>& r, int totalMs, BYTE firstPackets = 0,
+              int resendMs = 1300, ByNotifications* notifications = nullptr) {
     const ULONGLONG start = GetTickCount64(), end = start + totalMs;  // single absolute deadline
-    const int kResendMs = 1300;
     int sent = 0;
-    d.Flush();
+    if (!notifications) d.Flush();  // the FA09 listener also collects any notifications already queued
     for (;;) {
         LONGLONG now = (LONGLONG)GetTickCount64();
         if (now >= (LONGLONG)end) return false;
-        if (now >= (LONGLONG)start + (LONGLONG)sent * kResendMs) {
-            if (!SendRequest(d, cmd, (BYTE)(sent & 1))) return false;
+        if (now >= (LONGLONG)start + (LONGLONG)sent * resendMs) {
+            if (!SendRequest(d, cmd, (BYTE)((sent + firstPackets) & 1))) return false;
             ++sent;
         }
-        LONGLONG nextSend = (LONGLONG)start + (LONGLONG)sent * kResendMs;
+        LONGLONG nextSend = (LONGLONG)start + (LONGLONG)sent * resendMs;
         int wait = (int)(std::min<LONGLONG>(nextSend, (LONGLONG)end) - now);
         if (wait < 1) wait = 1;
         ULONGLONG before = GetTickCount64();
@@ -170,6 +206,7 @@ bool Exchange(HidDev& d, BYTE cmd, std::vector<BYTE>& r, int totalMs) {
         if (n < 0 && (int)(GetTickCount64() - before) + 20 < wait) return false;
         if (n < 20) continue;  // timeout (resend or give up above) or a short unrelated report
         if (r[0] != 0x13) continue;
+        if (notifications) notifications->Read(r);
         if ((r[1] & 0x7F) != cmd) continue;  // the receiver also pushes unrelated 0x13 frames
         if (std::all_of(r.begin() + 4, r.begin() + 19, [](BYTE b) { return b == 0; })) continue;  // echo of a request
         bool checksum = r[19] == Sum(r, 19);
@@ -181,13 +218,52 @@ bool Exchange(HidDev& d, BYTE cmd, std::vector<BYTE>& r, int totalMs) {
 
 // M HUB reads the model code from bytes 5..10. One user capture (myfinder-device-battery issue 476)
 // had it one byte earlier, so byte 4 is tried too. A code that matches neither leaves the model unknown.
-const wchar_t* IdentifyModel(HidDev& d) {
+const wchar_t* IdentifyModel(HidDev& d, ByNotifications* notifications) {
     std::vector<BYTE> r;
-    if (!Exchange(d, 0x05, r, 1300)) return nullptr;
+    // On the shared FA09 collection, try packet count 01 first, then 00 for older BY firmware.
+    if (notifications) {
+        if (!Exchange(d, 0x05, r, 1300, 1, 650, notifications)) return nullptr;
+        if (std::memcmp(&r[5], kK673Model, sizeof(kK673Model)) == 0 && r[19] == Sum(r, 19)) return kK673Name;
+    } else if (!Exchange(d, 0x05, r, 1300)) {
+        return nullptr;
+    }
     for (size_t off : { (size_t)5, (size_t)4 })
         for (const auto& m : kModels)
             if (std::memcmp(&r[off], m.code, 6) == 0) return m.name;
     return nullptr;
+}
+
+ByLink QueryFa09Link(HidDev& d, ByNotifications& notifications) {
+    std::vector<BYTE> r;
+    if (Exchange(d, 0x07, r, 250, 1, 1300, &notifications) && r[2] == 1 && r[3] == 0 &&
+        r[4] == 1 && r[5] <= 1 && r[19] == Sum(r, 19)) {
+        return r[5] ? ByLink::Online : ByLink::Offline;
+    }
+    return notifications.link;
+}
+
+// Drain the notification queue on the handle kept open between polls. False means the handle failed.
+bool ReadByNotifications(HidDev& d, ByNotifications& notifications) {
+    const ULONGLONG end = GetTickCount64() + 150;
+    std::vector<BYTE> r;
+    for (ULONGLONG now = GetTickCount64(); now + 30 <= end; now = GetTickCount64()) {
+        if (d.Read(r, 30) < 0) return GetTickCount64() - now >= 15;  // false on immediate I/O failure
+        notifications.Read(r);
+    }
+    return true;
+}
+
+bool AddK673Battery(PollContext& ctx, int percent) {
+    if (percent < 0) return false;
+    DeviceStatus s;
+    s.key = L"redragon:3554:FA09";
+    s.name = kK673Name;
+    s.kind = DeviceKind::Keyboard;
+    s.via = L"2.4 GHz receiver";
+    s.percent = percent;
+    s.graceSec = 1800;
+    ctx.Add(s, 0x3554, 0xFA09);
+    return true;
 }
 
 // --- HERO 68 Air / 8K Wireless Receiver (372E:106C) ---
@@ -355,9 +431,8 @@ bool QueryHeroBattery(HidDev& d, int& level, bool& charging) {
     return true;
 }
 
-// Other keyboards share these receiver ids: the Redragon K673 comes on 3554:FA09 as well, ignores
-// these frames, and every request wakes it right after it has gone to sleep (issue #191). A
-// receiver that has never answered since it was plugged in is therefore asked less and less often
+// These receiver IDs are also used by other keyboards, and probing can wake them (issue #191).
+// A receiver that has never answered since it was plugged in is asked less and less often
 // once it has stayed silent for a while (5, 10, 20, 40 minutes, then hourly). One answer brings
 // back the normal per-poll query; unplugging the receiver starts over. So does a keyboard on this receiver id
 // that had readings in the battery history before the app started: an AULA keyboard that was asleep or
@@ -551,6 +626,11 @@ bool CbmouseReadBattery(const HidColl& collection, int& percent, bool& charging)
 void PollAula(PollContext& ctx) {
     PollSc580(ctx);
 
+    static std::map<std::wstring, Fa09Listener> fa09Listeners;
+    for (auto it = fa09Listeners.begin(); it != fa09Listeners.end();) {
+        auto present = [&](const HidColl& c) { return c.path == it->first && IsFa09ByCollection(c); };
+        it = std::any_of(ctx.colls.begin(), ctx.colls.end(), present) ? std::next(it) : fa09Listeners.erase(it);
+    }
     static ReceiverState states[std::size(kReceivers)];
     for (size_t i = 0; i < std::size(kReceivers); i++) {
         USHORT vid = kReceivers[i].vid, pid = kReceivers[i].pid;
@@ -558,24 +638,59 @@ void PollAula(PollContext& ctx) {
         if (ctx.Find(vid, pid, [](const HidColl&) { return true; }).empty()) st = ReceiverState();  // unplugged
         if (!st.answered && ctx.SeenBefore(L"aula:" + Hex4(vid) + L":" + Hex4(pid))) st.answered = true;
         if (ctx.IsClaimed(vid, pid)) continue;
-        if (!st.answered && st.nextTry && GetTickCount64() < st.nextTry) continue;
+        bool backingOff = !st.answered && st.nextTry && GetTickCount64() < st.nextTry;
         bool tried = false, answered = false;
         if (IsAppleId(vid, pid) && !HasMchoseLayout(ctx, vid, pid)) continue;  // a SONiX dongle: sonix.cpp
         for (const HidColl* c : ctx.Find(vid, pid, IsByCollection)) {
-            HidDev d;
-            if (!d.Open(*c)) continue;
-            // The generic receiver names carry a model code (M HUB asks no other 3554 / 41E4 device).
+            const bool sharedFa09 = IsFa09ByCollection(*c);
+            ByNotifications notifications;
+            std::unique_ptr<HidDev> d;
+            auto listener = sharedFa09 ? fa09Listeners.find(c->path) : fa09Listeners.end();
+            if (listener != fa09Listeners.end()) {
+                if (ReadByNotifications(*listener->second.dev, notifications)) {
+                    if (listener->second.k673) {
+                        if (AddK673Battery(ctx, notifications.level)) break;
+                        continue;
+                    }
+                    d = std::move(listener->second.dev);
+                } else {
+                    notifications = {};
+                }
+                fa09Listeners.erase(listener);
+            }
+            if (backingOff && notifications.link != ByLink::Online) {
+                if (d) fa09Listeners.emplace(c->path, Fa09Listener{ std::move(d), false });
+                continue;
+            }
+            if (!d) {
+                d = std::make_unique<HidDev>();
+                if (!d->Open(*c)) continue;
+            }
+            // A sleeping keyboard cannot answer identification. The receiver can answer 07 itself.
+            if (sharedFa09 && !st.answered && notifications.link != ByLink::Online &&
+                QueryFa09Link(*d, notifications) == ByLink::Offline) {
+                fa09Listeners.emplace(c->path, Fa09Listener{ std::move(d), false });
+                continue;
+            }
+            // M HUB asks receivers with generic product names to identify their keyboard model.
             std::wstring product = HidProduct(*c);
             bool generic = product.find(L"2.4G Wireless Receiver") != std::wstring::npos ||
                            product.find(L"MCHOSE 2.4G Wireless") != std::wstring::npos;
             // M HUB names a 05AC:024F keyboard from its product string ("K87", "K99"), so ask for the
             // model code there whatever the name is.
-            const wchar_t* model = generic || IsAppleId(vid, pid) ? IdentifyModel(d) : nullptr;
+            const wchar_t* model = generic || IsAppleId(vid, pid) || sharedFa09
+                ? IdentifyModel(*d, sharedFa09 ? &notifications : nullptr) : nullptr;
+            if (model == kK673Name) {
+                if (ReadByNotifications(*d, notifications))
+                    fa09Listeners.emplace(c->path, Fa09Listener{ std::move(d), true });
+                if (AddK673Battery(ctx, notifications.level)) break;
+                continue;
+            }
             bool mchose = vid == 0x41E4 || IsAppleId(vid, pid) || model != nullptr;
             std::vector<BYTE> r;
             tried = true;
             // Byte 2 alternates 00 / 01 on resends; M HUB sends 01, the AULA references 00.
-            if (!Exchange(d, 0x4A, r, 4000)) continue;
+            if (!Exchange(*d, 0x4A, r, 4000)) continue;
             int level = r[5];
             if (level < 1 || level > 100) continue;
             answered = true;

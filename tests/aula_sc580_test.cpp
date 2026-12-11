@@ -35,6 +35,9 @@ std::vector<BYTE> WithChecksum(std::vector<BYTE> r) {
 int failures = 0, opens = 0, writes = 0;
 bool openOk = true, writeOk = true, ioError = false;
 std::vector<std::vector<BYTE>> replies;
+std::vector<std::vector<BYTE>> byIdentityReplies;
+std::vector<BYTE> byBatteryReply;
+std::vector<BYTE> byLinkReply;
 std::vector<std::wstring> opened;
 const char* current = "";
 
@@ -58,11 +61,46 @@ HidColl Collection(bool cable) {
     return c;
 }
 
+HidColl ByReceiver() {
+    HidColl c;
+    c.vid = 0x3554;
+    c.pid = 0xFA09;
+    c.iface = 1;
+    c.path = L"by";
+    c.caps.UsagePage = 0xFF02;
+    c.caps.Usage = 0x0002;
+    c.caps.InputReportByteLength = c.caps.OutputReportByteLength = 20;
+    return c;
+}
+
+std::vector<BYTE> ByReply(BYTE cmd, std::initializer_list<BYTE> payload) {
+    std::vector<BYTE> r{ 0x13, cmd, 0x01, 0x00, (BYTE)payload.size() };
+    r.insert(r.end(), payload);
+    r.resize(20, 0);
+    unsigned sum = 0;
+    for (BYTE b : r) sum += b;
+    r.back() = (BYTE)sum;
+    return r;
+}
+
+// K673RGB-Pro receiver reports captured on Windows.
+const std::vector<BYTE> kK673Identity{
+    0x13, 0x05, 0x01, 0x00, 0x0A, 0x03, 0x00, 0x00, 0x00, 0x00, 0x73, 0x00, 0x00, 0x10, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xA9
+};
+const std::vector<BYTE> kFa09LinkDown = ByReply(0x07, { 0x00 });  // checksum 0x1C
+const std::vector<BYTE> kFa09LinkUp = ByReply(0x07, { 0x01 });    // checksum 0x1D
+const std::vector<BYTE> kFa09Disconnected = ByReply(0x0A, { 0x02, 0x00, 0x00, 0x00 });  // checksum 0x24
+const std::vector<BYTE> kFa09Connected = ByReply(0x0A, { 0x02, 0x01, 0x00, 0x00 });  // checksum 0x25
+
 PollContext Context(std::initializer_list<bool> cables) {
     opens = writes = 0;
     openOk = writeOk = true;
     ioError = false;
     replies.clear();
+    byIdentityReplies.clear();
+    byBatteryReply.clear();
+    byLinkReply = kFa09LinkUp;
     opened.clear();
     PollContext ctx;
     for (bool cable : cables) ctx.colls.push_back(Collection(cable));
@@ -83,6 +121,20 @@ void HidDev::Flush() {}
 bool HidDev::Write(const std::vector<BYTE>& data, int) {
     if (data.size() == 20 && data[0] == 0x13 && data[1] == 0x4A) {  // BY receiver battery request (read-only)
         ++writes;
+        replies.push_back(byBatteryReply);
+        return writeOk;
+    }
+    if (data.size() == 20 && data[0] == 0x13 && data[1] == 0x05) {
+        ++writes;
+        auto expected = ByReply(0x05, {});
+        CHECK(data == expected);
+        replies.insert(replies.end(), byIdentityReplies.begin(), byIdentityReplies.end());
+        return writeOk;
+    }
+    if (data.size() == 20 && data[0] == 0x13 && data[1] == 0x07) {
+        ++writes;
+        CHECK(data == ByReply(0x07, {}));
+        replies.push_back(byLinkReply);
         return writeOk;
     }
     // 30 00 01 00 behind report id 0, zero data, zero checksum: the read-only device-info request.
@@ -214,43 +266,68 @@ int main() {
     PollAula(ctx);
     CHECK(ctx.out.empty() && writes == 1);
 
-    // BY keyboard receiver (3554:FA09): reply 13 4A, level at byte 5, state at byte 6 (0x10 = cable in).
-    auto byReply = [](BYTE level, BYTE state) {
-        std::vector<BYTE> r(20, 0);
-        r[0] = 0x13;
-        r[1] = 0x4A;
-        r[5] = level;
-        r[6] = state;
-        unsigned sum = 0;
-        for (int i = 0; i < 19; i++) sum += r[i];
-        r[19] = (BYTE)sum;
-        return r;
-    };
-    auto byPoll = [&](std::vector<BYTE> reply) {
+    current = "A disconnected FA09 receiver only gets the link status request";
+    ctx = Context({});
+    ctx.colls.push_back(ByReceiver());
+    byLinkReply = kFa09LinkDown;
+    PollAula(ctx);
+    CHECK(ctx.out.empty() && opens == 1 && writes == 1);
+
+    current = "K673: the captured link event and identity leave the battery level unknown";
+    ctx = Context({});
+    ctx.colls.push_back(ByReceiver());
+    replies = { kFa09Connected };
+    byIdentityReplies = { kK673Identity };
+    PollAula(ctx);
+    CHECK(ctx.out.empty() && opens == 0 && writes == 1);
+
+    current = "K673: the captured disconnect and reconnect carry link status only";
+    ctx = Context({});
+    ctx.colls.push_back(ByReceiver());
+    replies = { kFa09Disconnected, kFa09Connected };
+    PollAula(ctx);
+    CHECK(ctx.out.empty() && opens == 0 && writes == 0);
+
+    current = "K673: a simulated battery notification reads through the original handle";
+    ctx = Context({});
+    ctx.colls.push_back(ByReceiver());
+    auto badChecksum = ByReply(0x0A, { 0x05, 42, 0x01, 0x00 });
+    badChecksum.back() ^= 0xFF;
+    replies = { ByReply(0x0A, { 0x05, 0, 0x01, 0x00 }), kFa09Connected,
+                ByReply(0x0A, { 0x05, 101, 0x01, 0x00 }), badChecksum, ByReply(0x4A, { 0x02 }) };
+    PollAula(ctx);
+    s = Only(ctx);
+    CHECK(s && s->name == L"Redragon K673RGB-Pro" && s->key == L"redragon:3554:FA09" && s->percent == 0 &&
+          s->kind == DeviceKind::Keyboard && s->via == L"2.4 GHz receiver");
+    CHECK(ctx.IsClaimed(0x3554, 0xFA09) && opens == 0 && writes == 0);
+
+    current = "K673: silence waits for another notification";
+    ctx = Context({});
+    ctx.colls.push_back(ByReceiver());
+    PollAula(ctx);
+    CHECK(ctx.out.empty() && opens == 0 && writes == 0);
+
+    auto byPoll = [](BYTE level, BYTE state) {
         PollContext c = Context({});
-        HidColl rx;
-        rx.vid = 0x3554;
-        rx.pid = 0xFA09;
-        rx.iface = 1;
-        rx.path = L"by";
-        rx.caps.UsagePage = 0xFF02;
-        rx.caps.Usage = 0x0002;
-        rx.caps.InputReportByteLength = rx.caps.OutputReportByteLength = 20;
-        c.colls.push_back(rx);
-        replies = { reply };
+        c.colls.push_back(ByReceiver());
+        byIdentityReplies = { ByReply(0x05, { 0x03, 0x00, 0x00, 0x00, 0x00, 0xCD }) };
+        byBatteryReply = ByReply(0x4A, { level, state });
         PollAula(c);
         return c;
     };
-    current = "AULA keyboard on battery: its level";
-    ctx = byPoll(byReply(64, 0x01));
+    current = "Reusing a K673 receiver path after disconnect detects the AULA keyboard on its own";
+    ctx = Context({});
+    PollAula(ctx);
+    ctx = byPoll(64, 0x01);
     s = Only(ctx);
-    CHECK(s && s->percent == 64 && !s->charging && s->kind == DeviceKind::Keyboard);
+    CHECK(s && s->percent == 64 && !s->charging && s->kind == DeviceKind::Keyboard &&
+          s->name == L"AULA wireless keyboard" && writes == 3);
     current = "AULA keyboard wired and charging: the frozen 17% is not shown";
-    ctx = byPoll(byReply(17, 0x10));
+    ctx = byPoll(17, 0x10);
     s = Only(ctx);
     CHECK(s && s->charging && s->percent == -1 && s->connected);
     current = "AULA keyboard wired at 100%: fully charged";
-    ctx = byPoll(byReply(100, 0x10));
+    ctx = byPoll(100, 0x10);
     s = Only(ctx);
     CHECK(s && s->charging && s->percent == 100);
 
@@ -258,5 +335,5 @@ int main() {
         std::printf("AULA SC580: %d failed checks\n", failures);
         return 1;
     }
-    std::puts("AULA SC580 driver tests passed (captured replies, asleep, charging, full, dedup, retries, matching, deadline).");
+    std::puts("AULA driver tests passed (SC580, BY battery reads, K673 identity and link, passive notifications).");
 }
