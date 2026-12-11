@@ -2,6 +2,7 @@
 // Each driver looks at the enumerated HID collections, talks to the devices it recognises and
 // appends what it finds. A driver claims a device (vendor/product id) once it has handled it so
 // that the generic fallbacks further down the chain do not report it twice.
+#include <map>
 #include <set>
 #include <utility>
 #include <vector>
@@ -11,10 +12,16 @@
 
 struct PollContext
 {
+    struct WirelessIdentity {
+        std::wstring name;
+        DeviceKind kind = DeviceKind::Other;
+    };
     std::vector<HidColl> colls;
     std::set<std::pair<USHORT, USHORT>> claimed;
     std::set<std::wstring> btContainers; // container ids PollBluetooth already reported
     std::vector<DeviceStatus> out;
+    // Models identified by a vendor driver while waiting for a battery reading.
+    std::map<std::pair<USHORT, USHORT>, WirelessIdentity> wirelessIdentities;
     // Device keys that already had battery readings in the history when the app started (null in tests and
     // with history recording off). A driver can trust such a device to be real even when it is silent now.
     const std::set<std::wstring>* seenBefore = nullptr;

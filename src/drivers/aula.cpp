@@ -254,7 +254,11 @@ bool ReadByNotifications(HidDev& d, ByNotifications& notifications) {
 }
 
 bool AddK673Battery(PollContext& ctx, int percent) {
-    if (percent < 0) return false;
+    if (percent < 0) {
+        ctx.wirelessIdentities.insert_or_assign(
+            { 0x3554, 0xFA09 }, PollContext::WirelessIdentity{ kK673Name, DeviceKind::Keyboard });
+        return false;
+    }
     DeviceStatus s;
     s.key = L"redragon:3554:FA09";
     s.name = kK673Name;
