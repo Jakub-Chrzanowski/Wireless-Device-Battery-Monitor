@@ -156,6 +156,9 @@ int HidDev::Read(std::vector<BYTE>& buf, int timeoutMs) {
     return (int)buf.size();
 }
 std::wstring HidProduct(const HidColl&) { return L"Wireless-Receiver"; }
+std::wstring HidContainer(const std::wstring& path) { return path; }
+// The shared receiver offers a mouse collection alongside its keyboard collection.
+DeviceKind KindFromCollections(const std::vector<HidColl>&, USHORT, USHORT) { return DeviceKind::Mouse; }
 std::wstring Hex4(USHORT v) {
     wchar_t b[8];
     swprintf(b, 8, L"%04X", v);
@@ -272,14 +275,21 @@ int main() {
     byLinkReply = kFa09LinkDown;
     PollAula(ctx);
     CHECK(ctx.out.empty() && opens == 1 && writes == 1);
+    PollUnsupported(ctx);
+    s = Only(ctx);
+    CHECK(s && s->name == L"Wireless-Receiver (3554:FA09)");
 
-    current = "K673: the captured link event and identity leave the battery level unknown";
+    current = "K673: the captured model appears in No battery info as a keyboard";
     ctx = Context({});
     ctx.colls.push_back(ByReceiver());
     replies = { kFa09Connected };
     byIdentityReplies = { kK673Identity };
     PollAula(ctx);
     CHECK(ctx.out.empty() && opens == 0 && writes == 1);
+    PollUnsupported(ctx);
+    s = Only(ctx);
+    CHECK(s && s->unsupported && s->percent == -1 && s->name == L"Redragon K673RGB-Pro (3554:FA09)" &&
+          s->key == L"unsupported:3554:FA09" && s->kind == DeviceKind::Keyboard);
 
     current = "K673: the captured disconnect and reconnect carry link status only";
     ctx = Context({});
@@ -287,6 +297,8 @@ int main() {
     replies = { kFa09Disconnected, kFa09Connected };
     PollAula(ctx);
     CHECK(ctx.out.empty() && opens == 0 && writes == 0);
+    PollUnsupported(ctx);
+    CHECK(Only(ctx) && Only(ctx)->name == L"Redragon K673RGB-Pro (3554:FA09)");
 
     current = "K673: a simulated battery notification reads through the original handle";
     ctx = Context({});
@@ -296,6 +308,7 @@ int main() {
     replies = { ByReply(0x0A, { 0x05, 0, 0x01, 0x00 }), kFa09Connected,
                 ByReply(0x0A, { 0x05, 101, 0x01, 0x00 }), badChecksum, ByReply(0x4A, { 0x02 }) };
     PollAula(ctx);
+    PollUnsupported(ctx);
     s = Only(ctx);
     CHECK(s && s->name == L"Redragon K673RGB-Pro" && s->key == L"redragon:3554:FA09" && s->percent == 0 &&
           s->kind == DeviceKind::Keyboard && s->via == L"2.4 GHz receiver");
